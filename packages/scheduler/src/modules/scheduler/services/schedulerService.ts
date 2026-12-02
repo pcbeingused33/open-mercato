@@ -1,4 +1,5 @@
 import type { EntityManager } from '@mikro-orm/core'
+import type { AwilixContainer } from 'awilix'
 import { ScheduledJob } from '../data/entities.js'
 import { calculateNextRunForWrite } from '../lib/nextRunCalculator.js'
 import { withTenantActiveScheduleSlot } from '../lib/activeScheduleLimits.js'
@@ -6,8 +7,14 @@ import type { BullMQSchedulerService } from './bullmqSchedulerService.js'
 import { createLogger } from '@open-mercato/shared/lib/logger'
 import { createInvalidScheduleValueError } from '@open-mercato/shared/lib/schedule/invalidScheduleValue'
 import { clearScheduleSyncDeferred, markScheduleSyncDeferred } from '../lib/deferredScheduleSync.js'
+import { emitCrudSideEffects, flushCrudSideEffects } from '@open-mercato/shared/lib/commands/helpers'
+import { invalidateCrudCache } from '@open-mercato/shared/lib/crud/cache'
+import type { DataEngine } from '@open-mercato/shared/lib/data/engine'
 
 const logger = createLogger('scheduler')
+
+const SCHEDULED_JOB_RESOURCE = 'scheduler.job'
+const SCHEDULED_JOB_ENTITY_TYPE = 'scheduler:scheduled_job'
 
 export interface ScheduleRegistration {
   id: string
@@ -45,7 +52,42 @@ export class SchedulerService {
   constructor(
     private em: () => EntityManager,
     private bullmqService?: BullMQSchedulerService,
+    private container?: AwilixContainer,
   ) {}
+
+  /**
+   * Mirror the side effects of the `scheduler.jobs.*` CRUD commands (query index
+   * upsert/delete and CRUD API cache invalidation) for writes done through this service.
+   * Best-effort: the row is already written, so a failure here is logged, not thrown.
+   */
+  private async emitScheduleSideEffects(action: 'created' | 'updated' | 'deleted', schedule: ScheduledJob): Promise<void> {
+    if (!this.container) return
+    const identifiers = {
+      id: schedule.id,
+      organizationId: schedule.organizationId ?? null,
+      tenantId: schedule.tenantId ?? null,
+    }
+    try {
+      const dataEngine = this.container.resolve<DataEngine>('dataEngine')
+      await emitCrudSideEffects({
+        dataEngine,
+        action,
+        entity: schedule,
+        identifiers,
+        indexer: { entityType: SCHEDULED_JOB_ENTITY_TYPE },
+      })
+      await flushCrudSideEffects(dataEngine)
+      await invalidateCrudCache(
+        this.container,
+        SCHEDULED_JOB_RESOURCE,
+        identifiers,
+        identifiers.tenantId,
+        `scheduler.service.${action}`,
+      )
+    } catch (error: unknown) {
+      logger.error('Failed to emit schedule side effects', { scheduleId: schedule.id, action, err: error })
+    }
+  }
 
   /**
    * Register a new schedule (upsert)
@@ -79,6 +121,7 @@ export class SchedulerService {
     
     // Check if schedule already exists
     let schedule = await em.findOne(ScheduledJob, { id: registration.id })
+    const action = schedule ? 'updated' : 'created'
     const nextTenantId = registration.tenantId || null
     const nextSourceType = registration.sourceType ?? 'module'
     const nextIsEnabled = registration.isEnabled !== undefined ? registration.isEnabled : (schedule?.isEnabled ?? true)
@@ -146,6 +189,7 @@ export class SchedulerService {
         } finally {
           clearScheduleSyncDeferred(committedSchedule)
         }
+        await this.emitScheduleSideEffects(action, committedSchedule)
       })
       return
     }
@@ -156,6 +200,7 @@ export class SchedulerService {
       logger.error('Failed to sync with BullMQ', { scheduleId: schedule.id, err: error })
       // Don't throw - DB is source of truth, BullMQ sync is best-effort
     }
+    await this.emitScheduleSideEffects(action, schedule)
   }
 
   private async syncScheduleWithBullMQ(schedule: ScheduledJob): Promise<void> {
@@ -185,6 +230,7 @@ export class SchedulerService {
           logger.error('Failed to unregister from BullMQ', { scheduleId, err: error })
         }
       }
+      await this.emitScheduleSideEffects('deleted', schedule)
     }
   }
 
@@ -290,6 +336,7 @@ export class SchedulerService {
         logger.error('Failed to sync update with BullMQ', { scheduleId, err: error })
       }
     }
+    await this.emitScheduleSideEffects('updated', schedule)
   }
 
   /**
