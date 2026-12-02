@@ -146,7 +146,7 @@ export async function POST(req: Request) {
   let nextVersion: string | null
   await em.begin()
   try {
-    const metadataScope = { entityId, organizationId: auth.orgId, tenantId: auth.tenantId ?? null }
+    const metadataScope = { entityId, organizationId: scope.organizationId, tenantId: scope.tenantId }
     const entity: CustomEntity | null = entityMetadata
       ? await em.findOne(CustomEntity, metadataScope, { lockMode: LockMode.PESSIMISTIC_WRITE, refresh: true })
       : null
