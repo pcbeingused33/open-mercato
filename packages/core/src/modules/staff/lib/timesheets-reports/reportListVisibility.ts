@@ -8,8 +8,12 @@ import type { FilterGroup } from '@open-mercato/shared/lib/query/advanced-filter
 
 const reportMoneyFields = new Set(['total_amount', 'totalAmount', 'currency_code', 'currencyCode'])
 
+// `cf_<key>` / `cf:<key>` fall back to the bare index column, so the prefixes must not bypass the gate.
+const customFieldPrefix = /^cf[:_]/
+
 export function isReportMoneyField(field: string): boolean {
-  return reportMoneyFields.has(field.trim().split('.').at(-1) ?? '')
+  const name = field.trim().split('.').at(-1) ?? ''
+  return reportMoneyFields.has(name.replace(customFieldPrefix, ''))
 }
 
 export function hasReportMoneySort(query: Record<string, unknown>): boolean {
